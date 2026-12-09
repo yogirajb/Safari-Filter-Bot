@@ -472,4 +472,178 @@ async def process_auto_post(bot, raw_name, caption_text, first_thumb, has_thumb)
             imdb_year = str(imdb_info.get('year', ''))
             year = extracted_year or imdb_year or current_yr
             genres = imdb_info.get('genres', 'Drama, Action')
-            rating = imdb_info.get('rat
+            rating = imdb_info.get('rating', '0.0')
+            poster_url = imdb_info.get('poster', None)
+            plot = imdb_info.get('plot', 'No description available for this content.')
+            
+            imdb_lang = imdb_info.get('languages') or imdb_info.get('language')
+            if isinstance(imdb_lang, list):
+                imdb_lang = ", ".join(imdb_lang)
+            final_languages = detected_languages or imdb_lang or "Not Mentioned"
+        else:
+            genres = "Drama, Series" if final_season else "Drama, Action"
+            year = extracted_year or current_yr
+            rating = "0.0"
+            poster_url = None
+            plot = "No description available for this content."
+            final_languages = detected_languages or "Not Mentioned"
+
+        # Re-check under lock before posting in case another parallel file created the post while IMDb was fetching
+        async with MERGE_LOCK:
+            matched_key = find_similar_key(current_merge_key)
+            if matched_key:
+                post_data = ACTIVE_POSTS[matched_key]
+                post_data["episodes"].update(new_eps)
+                post_data["qualities"].update(new_qualities)
+                if is_comb:
+                    post_data["is_combined"] = True
+                new_ep_str = format_episode_string(post_data["episodes"], post_data["is_combined"])
+                order = ["480p", "720p", "1080p", "4K", "HEVC"]
+                sorted_q = [q for q in order if q in post_data["qualities"]]
+                updated_caption = build_safe_caption(
+                    post_data["title"], post_data["genres"], post_data["rating"],
+                    post_data["year"], new_ep_str, sorted_q, post_data["languages"],
+                    post_data["plot"], single_all_files_link
+                )
+                for channel_id, msg_id in list(post_data["msg_ids"].items()):
+                    try:
+                        await bot.edit_message_caption(
+                            chat_id=int(channel_id),
+                            message_id=int(msg_id),
+                            caption=updated_caption,
+                            parse_mode=enums.ParseMode.HTML,
+                            reply_markup=post_markup
+                        )
+                    except Exception:
+                        pass
+                return
+
+            # Reserve slot immediately to prevent duplicate posts
+            ACTIVE_POSTS[current_merge_key] = {
+                "msg_ids": {},
+                "title": title,
+                "genres": genres,
+                "rating": rating,
+                "year": year,
+                "languages": final_languages,
+                "plot": plot,
+                "episodes": set(new_eps),
+                "qualities": set(new_qualities),
+                "is_combined": is_comb,
+                "edited_for_comb": False
+            }
+
+        ep_str = format_episode_string(new_eps, is_comb)
+        final_caption = build_safe_caption(
+            title, genres, rating, year, ep_str, new_qualities, final_languages, plot, single_all_files_link
+        )
+
+        sent_msg_ids = {}
+        local_thumb_path = None
+        if not poster_url and has_thumb and first_thumb:
+            try:
+                local_thumb_path = await bot.download_media(first_thumb)
+            except Exception as e:
+                logging.error(f"Error downloading thumb: {e}")
+                local_thumb_path = None
+
+        final_photo = poster_url or local_thumb_path
+
+        for channel in target_channels:
+            try:
+                if final_photo:
+                    msg = await bot.send_photo(
+                        chat_id=int(channel),
+                        photo=final_photo,
+                        caption=final_caption,
+                        has_spoiler=True,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=post_markup
+                    )
+                else:
+                    msg = await bot.send_message(
+                        chat_id=int(channel),
+                        text=final_caption,
+                        parse_mode=enums.ParseMode.HTML,
+                        disable_web_page_preview=True,
+                        reply_markup=post_markup
+                    )
+                sent_msg_ids[str(channel)] = msg.id
+            except FloodWait as fw:
+                await asyncio.sleep(fw.value)
+                if final_photo:
+                    msg = await bot.send_photo(
+                        chat_id=int(channel),
+                        photo=final_photo,
+                        caption=final_caption,
+                        has_spoiler=True,
+                        parse_mode=enums.ParseMode.HTML,
+                        reply_markup=post_markup
+                    )
+                else:
+                    msg = await bot.send_message(
+                        chat_id=int(channel),
+                        text=final_caption,
+                        parse_mode=enums.ParseMode.HTML,
+                        disable_web_page_preview=True,
+                        reply_markup=post_markup
+                    )
+                sent_msg_ids[str(channel)] = msg.id
+            except Exception as e:
+                logging.error(f"Error sending post: {e}")
+
+        if local_thumb_path and os.path.exists(local_thumb_path):
+            try:
+                os.remove(local_thumb_path)
+            except Exception:
+                pass
+
+        async with MERGE_LOCK:
+            if current_merge_key in ACTIVE_POSTS:
+                ACTIVE_POSTS[current_merge_key]["msg_ids"] = sent_msg_ids
+
+    except Exception as e:
+        logging.error(f"Auto post execution error: {e}")
+
+
+@Client.on_message(filters.chat(CHANNELS) & media_filter)
+async def media(bot, message):
+    for file_type in ("document", "video", "audio"):
+        media = getattr(message, file_type, None)
+        if media is not None:
+            break
+    else:
+        return
+
+    media.file_type = file_type
+    media.caption = message.caption
+
+    thumbs = getattr(media, "thumbs", None)
+    has_thumb = bool(thumbs)
+    first_thumb = thumbs[0] if has_thumb else None
+
+    # 1. Save File to Database immediately so user searches work right away
+    try:
+        res = save_file(media)
+        if asyncio.iscoroutine(res):
+            res = await res
+        success, file_id = res
+    except Exception as e:
+        logging.error(f"Error saving to DB: {e}")
+        return
+    
+    if not success or not file_id:
+        return
+
+    # 2. Run Auto-Post in background task so Pyrogram workers stay free for /start & searches
+    if not AUTO_POST or not POST_CHANNELS:
+        return
+
+    raw_name = getattr(media, "file_name", None) or "Media"
+    caption_text = media.caption or ""
+
+    task = asyncio.create_task(
+        process_auto_post(bot, raw_name, caption_text, first_thumb, has_thumb)
+    )
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
